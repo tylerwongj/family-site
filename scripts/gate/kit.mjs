@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 2;
+export const GATE_KIT_VERSION = 3;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -187,13 +187,16 @@ export async function pageCheck(url, { wait = 'body', settleMs = 3000, viewport 
   const b = b0 || await browser();
   const problems = [];
   try {
-    const page = await b.newPage({ viewport });
+    // the hub's friends socket (every Good Twist page opens one) is answered here, never the live server (Knockout Putt 2026-11-06)
+    const ctx = await b.newContext({ viewport });
+    await ctx.routeWebSocket(/friends\/ws/, () => {});
+    const page = await ctx.newPage();
     page.on('pageerror', (e) => problems.push(`page error: ${e.message.slice(0, 200)}`));
     page.on('console', (m) => { if (m.type() === 'error') problems.push(`console error: ${m.text().slice(0, 200)}`); });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
     await page.waitForSelector(wait, { state: 'attached', timeout: 15000 }).catch(() => problems.push(`never showed ${wait}`));
     await page.waitForTimeout(settleMs);
-    await page.close();
+    await ctx.close();
   } finally { if (!b0) await b.close(); }
   return [...new Set(problems)];
 }
@@ -206,8 +209,13 @@ export function everyGame(url, slug) {
     name: 'every-game checks (game hub)',
     run: () => {
       if (!fs.existsSync(tool)) return `game-hub is missing on this computer (${tool})`;
-      const r = spawnSync(process.execPath, [tool, '--url', typeof url === 'function' ? url() : url, '--as', slug], { cwd: path.dirname(path.dirname(tool)), encoding: 'utf8', maxBuffer: 1 << 27, timeout: 600000 });
-      return r.status === 0 || tail(`${r.stdout}\n${r.stderr}`);
+      // 15 min: the full set takes ~6 min alone on Tyler's 6-core PC (Patch Rush 2026-11-07: 5:54), more while other chats run
+      const LIMIT = 900000;
+      const r = spawnSync(process.execPath, [tool, '--url', typeof url === 'function' ? url() : url, '--as', slug], { cwd: path.dirname(path.dirname(tool)), encoding: 'utf8', maxBuffer: 1 << 27, timeout: LIMIT });
+      if (r.error?.code === 'ETIMEDOUT') return `the every-game checks were still running after ${LIMIT / 60000} min and were stopped (a busy PC?): re-run; the game was not judged`;
+      // keep the reason lines ("  - controls: steer left ... changed nothing"): the summary row alone can't be fixed from
+      const why = `${r.stdout}`.split(/\r?\n/).filter((l) => /^\s+- /.test(l)).join('\n');
+      return r.status === 0 || [tail(`${r.stdout}\n${r.stderr}`), why].filter(Boolean).join('\n').slice(0, 2400);
     },
   };
 }

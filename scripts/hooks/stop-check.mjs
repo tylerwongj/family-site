@@ -2,7 +2,7 @@
 // so it runs on the PC and the Mac). When a chat tries to finish and a source file changed since the last PASS, run
 // scripts/quick-check.mjs. FAIL = the chat is told what broke and keeps working. Nothing changed = instant.
 // Two chats in one folder: the second waits for the first run and uses its result (no port clash).
-// After 3 fails on the same version the chat may stop, but must tell Tyler (no endless loop).
+// One block per version: finishing again with no source change lets the chat stop, but it must tell Tyler.
 // Don't edit this copy: change shared-ai-context/gate-kit, then install.mjs --update.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -40,15 +40,15 @@ if (!(last?.fp === fp)) {
 }
 if (last.result === 'PASS') { fs.rmSync(FAILS, { force: true }); process.exit(0); }
 
-const f = readJson(FAILS, {});
-const n = f.fp === fp ? f.n + 1 : 1;
-fs.writeFileSync(FAILS, JSON.stringify({ fp, n }));
-const report = (last.items || []).filter((i) => !i.pass).map((i) => `FAIL ${i.name}\n    ${String(i.why || '').replace(/\n/g, '\n    ')}`).join('\n').slice(0, 4000);
-if (n > 3) {
-  console.log(JSON.stringify({ systemMessage: `${name} gate still FAILS after 3 tries (version ${fp}). The chat stopped; it must tell Tyler what is broken.` }));
+// One block per version: an unchanged version re-reports the same saved FAIL, so blocking again only re-reads the chat
+// (Flopdunk Brawl 2026-11-10: 8 such repeats on a 400k-token chat). Changed source = a new version = a fresh block.
+if (readJson(FAILS, {}).fp === fp) {
+  console.log(JSON.stringify({ systemMessage: `${name} gate still FAILS on an unchanged version (${fp}). The chat stopped; it must tell Tyler what is broken.` }));
   process.exit(0);
 }
+fs.writeFileSync(FAILS, JSON.stringify({ fp }));
+const report = (last.items || []).filter((i) => !i.pass).map((i) => `FAIL ${i.name}\n    ${String(i.why || '').replace(/\n/g, '\n    ')}`).join('\n').slice(0, 4000);
 console.log(JSON.stringify({
   decision: 'block',
-  reason: `${name} gate FAILED (try ${n} of 3; version ${fp}). Fix it before you finish; never weaken a check to make it pass unless the check itself is wrong (then say so to Tyler).\n${report}\nRerun: node scripts/quick-check.mjs`,
+  reason: `${name} gate FAILED (version ${fp}). Fix it before you finish; never weaken a check to make it pass unless the check itself is wrong (then say so to Tyler). If you cannot fix it in this reply, stop and tell Tyler what is still failing: finishing again with no code change is let through.\n${report}\nRerun: node scripts/quick-check.mjs`,
 }));
