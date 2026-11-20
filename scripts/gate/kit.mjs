@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 3;
+export const GATE_KIT_VERSION = 4;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -65,6 +65,19 @@ export async function runGate(items, { name = path.basename(ROOT), after } = {})
     try { const b = fs.readFileSync(path.join(ROOT, f)); return b.length < 2e6 && b.some((c) => c < 32 && c !== 9 && c !== 10 && c !== 13); } catch { return false; }
   });
   { const r = { name: 'no invisible control characters in code', pass: !stray.length, why: `${stray.slice(0, 5).join(', ')}: a backslash went through a shell (\\b became a backspace). Rewrite those lines with the Edit tool.` }; results.push(r); if (!r.pass) say(r); }
+  // Every gate, free (~1-5 s): Tyler's shared ESLint rules (shared-ai-context/lint), each one a real past mistake with a
+  // message written to the AI. Old problems sit in the project's eslint-suppressions.json; only new ones fail.
+  {
+    const s = Date.now();
+    let r;
+    try {
+      const { lint } = await import(pathToFileURL(path.join(SHARED, 'lint', 'run.mjs')).href);
+      const l = await lint(ROOT);
+      r = { name: "Tyler's lint rules (shared ESLint)", pass: l.pass, why: l.problems.slice(0, 8).map((p) => `${p.file}:${p.line}  ${p.message}`).join('\n') };
+    } catch (e) { r = { name: "Tyler's lint rules (shared ESLint)", pass: false, why: `the shared lint didn't run: ${String(e?.message || e).slice(0, 300)} (needs ~/Documents/shared-ai-context/lint; node shared-ai-context/lint/self-test.mjs)` }; }
+    r.sec = Math.round((Date.now() - s) / 100) / 10;
+    results.push(r); if (!r.pass) say(r);
+  }
   try {
     for (const it of items.filter(Boolean)) {
       const s = Date.now();
