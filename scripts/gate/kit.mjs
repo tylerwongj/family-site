@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 4;
+export const GATE_KIT_VERSION = 5;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -49,9 +49,17 @@ const tail = (text) => {
 // (passes on exit 0; or { name, cmd: () => 'command' } when it needs a url an earlier item made) or a function returning true/undefined (pass), a string (fail: why), an array of problems
 // (pass when empty) or { pass, why }. Writes .proof/gate-last.json (read by the Stop hook, gates.mjs and Mission
 // Control's Checks tab). Returns the exit code: `process.exitCode = await runGate([...])`.
+// GATE_ONLY=<regex> (how test-the-tester runs a break's own check alone) runs only the items whose name matches, plus
+// the items marked `setup: true` (starting the app); it is never a gate pass: it writes .proof/gate-partial.json, not
+// the stamp the Stop hook trusts.
 export async function runGate(items, { name = path.basename(ROOT), after } = {}) {
   const t0 = Date.now();
   const fp = fingerprint();
+  const onlyArg = process.env.GATE_ONLY || '';
+  const only = onlyArg ? new RegExp(onlyArg, 'i') : null;
+  const picked = (n) => !only || only.test(n);
+  const list = items.filter(Boolean).filter((it) => it.setup || picked(it.name));
+  const CTRL = 'no invisible control characters in code', LINT = "Tyler's lint rules (shared ESLint)";
   const results = [];
   const say = (r) => console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.name}${r.pass ? '' : `\n    ${String(r.why || 'failed').replace(/\n/g, '\n    ')}`}`);
   if (fs.existsSync(PLANTED) && !process.env.PLANTED_BY_TESTER) {
@@ -59,27 +67,34 @@ export async function runGate(items, { name = path.basename(ROOT), after } = {})
     const r = { name: 'no planted break left behind', pass: false, why: `${left.file} still has a break the tester planted: run node scripts/test-the-tester.mjs (it puts the file back first)` };
     results.push(r); say(r);
   }
+  if (only && !list.some((it) => !it.setup) && !picked(CTRL) && !picked(LINT)) {
+    const r = { name: 'GATE_ONLY names a check', pass: false, why: `no item of scripts/quick-check.mjs matches /${onlyArg}/` };
+    results.push(r); say(r);
+  }
   // Every gate, free: a backslash sent through a shell (node -e, a heredoc) becomes an invisible control character
   // in code (\b turned into a backspace on 2026-10-16 and again 2026-10-22). Write code with Edit/Write instead.
-  const stray = sourceFiles(ROOT).filter((f) => /\.(m?[jt]sx?|cjs|css|html?|json|py|cs|gd|svelte|vue)$/i.test(f)).filter((f) => {
-    try { const b = fs.readFileSync(path.join(ROOT, f)); return b.length < 2e6 && b.some((c) => c < 32 && c !== 9 && c !== 10 && c !== 13); } catch { return false; }
-  });
-  { const r = { name: 'no invisible control characters in code', pass: !stray.length, why: `${stray.slice(0, 5).join(', ')}: a backslash went through a shell (\\b became a backspace). Rewrite those lines with the Edit tool.` }; results.push(r); if (!r.pass) say(r); }
+  if (picked(CTRL)) {
+    const stray = sourceFiles(ROOT).filter((f) => /\.(m?[jt]sx?|cjs|css|html?|json|py|cs|gd|svelte|vue)$/i.test(f)).filter((f) => {
+      try { const b = fs.readFileSync(path.join(ROOT, f)); return b.length < 2e6 && b.some((c) => c < 32 && c !== 9 && c !== 10 && c !== 13); } catch { return false; }
+    });
+    const r = { name: CTRL, pass: !stray.length, why: `${stray.slice(0, 5).join(', ')}: a backslash went through a shell (\\b became a backspace). Rewrite those lines with the Edit tool.` };
+    results.push(r); if (!r.pass) say(r);
+  }
   // Every gate, free (~1-5 s): Tyler's shared ESLint rules (shared-ai-context/lint), each one a real past mistake with a
   // message written to the AI. Old problems sit in the project's eslint-suppressions.json; only new ones fail.
-  {
+  if (picked(LINT)) {
     const s = Date.now();
     let r;
     try {
       const { lint } = await import(pathToFileURL(path.join(SHARED, 'lint', 'run.mjs')).href);
       const l = await lint(ROOT);
-      r = { name: "Tyler's lint rules (shared ESLint)", pass: l.pass, why: l.problems.slice(0, 8).map((p) => `${p.file}:${p.line}  ${p.message}`).join('\n') };
-    } catch (e) { r = { name: "Tyler's lint rules (shared ESLint)", pass: false, why: `the shared lint didn't run: ${String(e?.message || e).slice(0, 300)} (needs ~/Documents/shared-ai-context/lint; node shared-ai-context/lint/self-test.mjs)` }; }
+      r = { name: LINT, pass: l.pass, why: l.problems.slice(0, 8).map((p) => `${p.file}:${p.line}  ${p.message}`).join('\n') };
+    } catch (e) { r = { name: LINT, pass: false, why: `the shared lint didn't run: ${String(e?.message || e).slice(0, 300)} (needs ~/Documents/shared-ai-context/lint; node shared-ai-context/lint/self-test.mjs)` }; }
     r.sec = Math.round((Date.now() - s) / 100) / 10;
     results.push(r); if (!r.pass) say(r);
   }
   try {
-    for (const it of items.filter(Boolean)) {
+    for (const it of list) {
       const s = Date.now();
       let pass = false, why = '';
       try {
@@ -102,12 +117,14 @@ export async function runGate(items, { name = path.basename(ROOT), after } = {})
   } finally { try { await after?.(); } catch { /* cleanup is best effort */ } }
   const failed = results.filter((r) => !r.pass);
   const took = Math.round((Date.now() - t0) / 1000);
-  console.log(`\n${failed.length ? `FAIL  ${failed.length} of ${results.length} failed` : `PASS  all ${results.length} passed`} (${took} s, ${name} version ${fp})`);
-  fs.mkdirSync(path.dirname(LAST), { recursive: true });
-  fs.writeFileSync(LAST, JSON.stringify({
+  console.log(`\n${failed.length ? `FAIL  ${failed.length} of ${results.length} failed` : `PASS  all ${results.length} passed`} (${took} s, ${name} version ${fp}${only ? `; only /${onlyArg}/: not a gate pass` : ''})`);
+  const stamp = {
     result: failed.length ? 'FAIL' : 'PASS', at: new Date().toISOString(), took, fp, name, kit: GATE_KIT_VERSION,
     by: process.env.GATE_BY || 'manual', items: results.map((r) => ({ name: r.name, pass: r.pass, why: String(r.why || '').slice(0, 400), sec: r.sec })),
-  }, null, 1));
+  };
+  fs.mkdirSync(path.dirname(LAST), { recursive: true });
+  if (only) fs.writeFileSync(path.join(path.dirname(LAST), 'gate-partial.json'), JSON.stringify({ ...stamp, only: onlyArg, result: failed.length ? 'FAIL' : 'PARTIAL' }, null, 1));
+  else fs.writeFileSync(LAST, JSON.stringify(stamp, null, 1));
   return failed.length ? 1 : 0;
 }
 

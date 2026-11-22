@@ -28,8 +28,11 @@ if (!(last?.fp === fp)) {
   if (!(last?.fp === fp)) {
     fs.writeFileSync(LOCK, JSON.stringify({ pid: process.pid, fp, at: new Date().toISOString() }));
     let r;
+    // the whole gate, always: a GATE_ONLY left in the environment would run some checks and record their exit code as a PASS
+    const env = { ...process.env, GATE_BY: process.env.GATE_BY || 'stop-hook' };
+    delete env.GATE_ONLY;
     try {
-      r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'quick-check.mjs')], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 27, env: { ...process.env, GATE_BY: process.env.GATE_BY || 'stop-hook' } });
+      r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'quick-check.mjs')], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 27, env });
     } finally { fs.rmSync(LOCK, { force: true }); }
     last = readJson(LAST);
     if (!(last?.fp === fp)) { // a quick check that doesn't stamp (or crashed before it could): record its exit code here
