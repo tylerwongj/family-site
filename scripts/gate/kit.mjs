@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 5;
+export const GATE_KIT_VERSION = 6;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -241,7 +241,8 @@ export function everyGame(url, slug) {
       if (!fs.existsSync(tool)) return `game-hub is missing on this computer (${tool})`;
       // 15 min: the full set takes ~6 min alone on Tyler's 6-core PC (Patch Rush 2026-11-07: 5:54), more while other chats run
       const LIMIT = 900000;
-      const r = spawnSync(process.execPath, [tool, '--url', typeof url === 'function' ? url() : url, '--as', slug], { cwd: path.dirname(path.dirname(tool)), encoding: 'utf8', maxBuffer: 1 << 27, timeout: LIMIT });
+      // --dir: this project's folder, so the hub's code checks read its files as they are (unpushed work, a scratch clone)
+      const r = spawnSync(process.execPath, [tool, '--url', typeof url === 'function' ? url() : url, '--as', slug, '--dir', ROOT], { cwd: path.dirname(path.dirname(tool)), encoding: 'utf8', maxBuffer: 1 << 27, timeout: LIMIT });
       if (r.error?.code === 'ETIMEDOUT') return `the every-game checks were still running after ${LIMIT / 60000} min and were stopped (a busy PC?): re-run; the game was not judged`;
       // keep the reason lines ("  - controls: steer left ... changed nothing"): the summary row alone can't be fixed from
       const why = `${r.stdout}`.split(/\r?\n/).filter((l) => /^\s+- /.test(l)).join('\n');
