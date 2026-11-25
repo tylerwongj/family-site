@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, LAST, fingerprint, readJson, editedBy } from '../gate/kit.mjs';
+import { ROOT, LAST, PLANTED, fingerprint, readJson, editedBy } from '../gate/kit.mjs';
 
 let input = {};
 try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { /* run by hand: no hook input */ }
@@ -17,6 +17,14 @@ const name = path.basename(ROOT);
 const LOCK = path.join(ROOT, '.proof', 'gate-run.lock');
 const FAILS = path.join(ROOT, '.proof', 'gate-fails.json');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// A tester run is planting known bugs right now (its pid is alive): every version it plants is broken on purpose, so
+// gating now only re-blocks the chat once per plant (park-day 2026-11-20: 7 blocks in 9 minutes). Its own run reports;
+// the chat's next stop after it finishes is gated as usual. The tester's own hook calls (PLANTED_BY_TESTER) still run.
+const planted = readJson(PLANTED);
+if (planted?.pid && !process.env.PLANTED_BY_TESTER && alive(planted.pid)) {
+  console.log(JSON.stringify({ systemMessage: `${name}: a tester run (pid ${planted.pid}) is planting known bugs to prove the gate, so the gate waits; it runs at this chat's next stop after that run ends.` }));
+  process.exit(0);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 fs.mkdirSync(path.join(ROOT, '.proof'), { recursive: true });
 

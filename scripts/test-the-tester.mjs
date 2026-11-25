@@ -98,7 +98,7 @@ for (const b of basePass ? breaks : []) {
   const s = Date.now();
   try {
     fs.mkdirSync(path.dirname(PLANTED), { recursive: true });
-    fs.writeFileSync(PLANTED, JSON.stringify({ file: b.file, original }));
+    fs.writeFileSync(PLANTED, JSON.stringify({ file: b.file, original, pid: process.pid })); // pid: the Stop hook leaves a live run alone
     fs.writeFileSync(file, original.replace(from, to));
     const r = gate(b.check ? [b.check] : null);
     block = b.check ? failBlock(r.stdout, b.check) : r.status !== 0 ? `${r.stdout}${r.stderr}` : '';
