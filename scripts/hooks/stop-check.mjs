@@ -3,13 +3,16 @@
 // scripts/quick-check.mjs. FAIL = the chat is told what broke and keeps working. Nothing changed = instant.
 // Two chats in one folder: the second waits for the first run and uses its result (no port clash).
 // One block per version: finishing again with no source change lets the chat stop, but it must tell Tyler.
+// A chat that never changed this folder (only read it) isn't gated: a red gate from another chat's work is that chat's.
 // Don't edit this copy: change shared-ai-context/gate-kit, then install.mjs --update.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, LAST, fingerprint, readJson } from '../gate/kit.mjs';
+import { ROOT, LAST, fingerprint, readJson, editedBy } from '../gate/kit.mjs';
 
-try { fs.readFileSync(0, 'utf8'); } catch { /* run by hand: no hook input */ }
+let input = {};
+try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { /* run by hand: no hook input */ }
+if (!editedBy(input.transcript_path)) process.exit(0);
 const name = path.basename(ROOT);
 const LOCK = path.join(ROOT, '.proof', 'gate-run.lock');
 const FAILS = path.join(ROOT, '.proof', 'gate-fails.json');

@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 6;
+export const GATE_KIT_VERSION = 7;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -26,6 +26,44 @@ const NOT_SOURCE = (f) => /\.(md|txt)$/i.test(f) || /^(docs|\.claude|\.proof|\.l
 const sourceFiles = (root) => {
   try { return execSync('git ls-files -co --exclude-standard', { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\n').filter((x) => x && !NOT_SOURCE(x)).sort(); } catch { return []; }
 };
+// Did THIS chat change the project? Its transcript (and its helpers' transcripts in <transcript>/subagents/) has an
+// Edit / Write / MultiEdit / NotebookEdit inside root, or a shell command that writes (sed -i, >, git pull, Set-Content...)
+// not run after a cd to another folder. A chat that only read here never answers for another chat's half-done work
+// (2026-11-24: a read-only Mission Control chat was blocked twice by a red gate from another chat's unfinished edits,
+// rewriting its reply each time). A false "yes" only runs the gate as before; no transcript (run by hand, by
+// gate-required.js for another folder's chat, by the tester) = yes.
+const SHELL_WRITE = /(?:^|[;&|(]\s*)(?:sed\s+-i|perl\s+-\w*i|mv|cp|rm|tee|touch|mkdir|git\s+(?:apply|checkout|switch|reset|restore|merge|pull|stash|rebase|cherry-pick|revert|am|clean)|npm(?:\.cmd)?\s+(?:i|install|uninstall)|Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item)\b|(?<![0-9&=>-])>>?\s*(?!&|\/dev\/null|\$null|nul\b)[^\s|;&>=]/i;
+// Code in quotes (node -e "...", a heredoc'd script) is read for file writes only: "x > 0" there is no redirect.
+const CODE_WRITE = /\b(?:writeFileSync|appendFileSync|renameSync|rmSync|unlinkSync|copyFileSync|writeFile|appendFile)\s*\(/;
+const shellWrites = (cmd) => CODE_WRITE.test(cmd) || SHELL_WRITE.test(cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""'));
+const normPath = (p) => path.resolve(String(p).replace(/^~(?=[\\/])/, os.homedir()).replace(/^\/([a-z])\//i, '$1:/')).replace(/\\/g, '/').toLowerCase();
+export function editedBy(transcript, root = ROOT) {
+  if (!transcript || !fs.existsSync(transcript)) return true;
+  const r = normPath(root);
+  const inside = (p) => { const n = normPath(p); return n === r || n.startsWith(r + '/'); };
+  const files = [transcript];
+  const sub = path.join(transcript.replace(/\.jsonl$/, ''), 'subagents');
+  try { for (const f of fs.readdirSync(sub)) if (f.endsWith('.jsonl')) files.push(path.join(sub, f)); } catch { /* no helpers */ }
+  for (const f of files) {
+    let text;
+    try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (!line.includes('"tool_use"')) continue;
+      let e;
+      try { e = JSON.parse(line); } catch { continue; }
+      for (const p of (e.message && Array.isArray(e.message.content) ? e.message.content : [])) {
+        if (p.type !== 'tool_use' || !p.input) continue;
+        if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(p.name) && inside(p.input.file_path || p.input.notebook_path || '')) return true;
+        if (/^(Bash|PowerShell)$/.test(p.name) && shellWrites(String(p.input.command || ''))) {
+          const cd = /^\s*(?:cd|Set-Location|pushd)\s+(["']?)([^"';&\n]+)\1/i.exec(String(p.input.command));
+          if (!cd || inside(cd[2].trim())) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export function fingerprint(root = ROOT) {
   const h = createHash('sha1');
   for (const f of sourceFiles(root)) {
