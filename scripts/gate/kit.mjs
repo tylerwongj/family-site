@@ -1,5 +1,5 @@
 // Gate kit library (shared-ai-context/gate-kit, copied into each project as scripts/gate/kit.mjs). Don't edit the
-// copy: change the kit, then `node C:/Users/tyler/Documents/shared-ai-context/gate-kit/install.mjs --update`.
+// copy: change the kit, then `node ~/Documents/shared-ai-context/gate-kit/install.mjs --update`.
 // A gate (Lauren Tan's rung 3) = scripts/quick-check.mjs runs the REAL app headless + muted and prints PASS/FAIL per
 // item; the Stop hook (scripts/hooks/stop-check.mjs) blocks a chat from finishing on FAIL; scripts/test-the-tester.mjs
 // proves each check fails when a real past bug is put back.
@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 8;
+export const GATE_KIT_VERSION = 9;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -26,6 +26,110 @@ const NOT_SOURCE = (f) => /\.(md|txt)$/i.test(f) || /^(docs|\.claude|\.proof|\.l
 const sourceFiles = (root) => {
   try { return execSync('git ls-files -co --exclude-standard', { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\n').filter((x) => x && !NOT_SOURCE(x)).sort(); } catch { return []; }
 };
+// The kit's own files in a project (install.mjs --update copies them in; each computer's sync commits them by itself).
+export const KIT_OWN = ['scripts/gate/kit.mjs', 'scripts/hooks/stop-check.mjs', 'scripts/test-the-tester.mjs'];
+const git = (args, root, timeout = 15000) => spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+const gitLines = (args, root) => git(args, root).stdout?.split('\n').map((l) => l.trim()).filter(Boolean) || [];
+
+// Is this copy behind GitHub? Tyler works on two computers, and a copy that missed the other one's pushes is judged
+// on old code (2026-11-25: Rooftop Tag, Bolt Squad and Trap Party Royale looked blocked by "older gaps" for hours on
+// the Mac; GitHub already had the fixes, a fetch + rebase cleared them). Fetches origin (at most once per
+// GATE_FETCH_EVERY_MS, default 2 min: a tester run starts the gate per break), then compares HEAD with origin's main
+// branch. Returns { behind, main, files }: files = source on GitHub that differs here (the kit's own files, which
+// both computers commit by themselves, and notes don't count), or { skip: why } when there is no remote or no network.
+export function behindGitHub(root = ROOT) {
+  if (git(['remote', 'get-url', 'origin'], root).status !== 0) return { skip: 'no GitHub remote' };
+  let fetched = 0;
+  try { fetched = fs.statSync(path.resolve(root, git(['rev-parse', '--git-path', 'FETCH_HEAD'], root).stdout.trim())).mtimeMs; } catch { /* never fetched */ }
+  if (Date.now() - fetched >= Number(process.env.GATE_FETCH_EVERY_MS ?? 120000)) {
+    const f = git(['fetch', '--quiet', '--no-tags', 'origin'], root, 30000);
+    if (f.status !== 0) return { skip: `git fetch failed (offline?): ${String(f.error?.message || f.stderr || '').trim().split('\n').pop().slice(0, 160)}` };
+  }
+  const head = git(['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], root).stdout?.trim();
+  const main = [head, 'origin/main', 'origin/master'].find((b) => b && git(['rev-parse', '--verify', '--quiet', `${b}^{commit}`], root).status === 0);
+  if (!main) return { skip: 'GitHub has no main branch yet' };
+  const behind = Number(git(['rev-list', '--count', `HEAD..${main}`], root).stdout?.trim() || 0);
+  if (!behind) return { behind: 0, main, files: [] };
+  // changed on GitHub since the copies split AND still different here (an edit both sides made doesn't count)
+  const differ = new Set(gitLines(['diff', '--name-only', 'HEAD', main], root));
+  const files = gitLines(['diff', '--name-only', `HEAD...${main}`], root).filter((f) => differ.has(f) && !KIT_OWN.includes(f) && !NOT_SOURCE(f));
+  return { behind, main, files };
+}
+
+// The code the gate runs: scripts/quick-check.mjs, package.json's test script, test files, and every project file
+// those name by a relative path (an import, a spawned script, `npm run x`), followed on. Never node_modules or
+// builds, the kit's own files or scripts/gate-breaks.mjs (planted bugs on purpose).
+const CODE_FILE = /\.([cm]?[jt]sx?|py|sh)$/i;
+const BUILT = /(^|\/)(node_modules|dist|build|vendor|coverage|\.wrangler)\//;
+export function gateCode(root = ROOT) {
+  const all = new Set(sourceFiles(root).filter((f) => CODE_FILE.test(f) && !BUILT.test(f) && !KIT_OWN.includes(f) && f !== 'scripts/gate-breaks.mjs'));
+  const scripts = readJson(path.join(root, 'package.json'), {})?.scripts || {};
+  const seen = new Set(), queue = [], ran = new Set();
+  const add = (f) => { if (all.has(f) && !seen.has(f)) { seen.add(f); queue.push(f); } };
+  const follow = (text, from) => {
+    for (const m of text.matchAll(/['"`\s]((?:\.{1,2}\/)*[\w@-][\w@./-]*\.(?:[cm]?[jt]sx?|py|sh))(?=['"`\s]|$)/g)) {
+      add(path.posix.normalize(path.posix.join(from, m[1])));
+      add(path.posix.normalize(m[1]));
+    }
+    for (const m of text.matchAll(/\bnpm(?:\.cmd)?\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) {
+      if (typeof scripts[m[1]] === 'string' && !ran.has(m[1])) { ran.add(m[1]); follow(` ${scripts[m[1]]} `, '.'); }
+    }
+  };
+  add('scripts/quick-check.mjs');
+  for (const f of all) if (/(^|\/)(tests?|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/.test(f)) add(f);
+  follow(' npm test ', '.');
+  while (queue.length) {
+    const f = queue.shift();
+    let text = '';
+    try { text = fs.readFileSync(path.join(root, f), 'utf8'); } catch { continue; }
+    if (text.length < 2e6) follow(text, path.posix.dirname(f));
+  }
+  return [...seen].sort();
+}
+
+// A path that exists only on Tyler's PC makes the gate crash on the Mac, where most chats run (2026-11-25: Trap Race's
+// play-check imported the shared UI audit by file:///C:/Users/tyler/..., and 8 more games did the same). Only a string
+// that IS the path counts ('C:/Users/tyler/Documents/x', `file:///C:/...`): text that mentions one (a prompt telling
+// the PC what to run) and comment lines don't. A line that must name the PC path ends with `pc-path-ok: <why>`.
+const PC_PATH = /['"`](?:file:\/\/\/C:\/Users\/tyler\b|C:\/Users\/tyler\/Documents\b)/i;
+export function pcOnlyPaths(root = ROOT) {
+  const hits = [];
+  for (const f of gateCode(root)) {
+    let text = '';
+    try { text = fs.readFileSync(path.join(root, f), 'utf8'); } catch { continue; }
+    if (!PC_PATH.test(text)) continue;
+    const hash = /\.(py|sh)$/i.test(f);
+    text.split(/\r?\n/).forEach((line, i) => {
+      const m = PC_PATH.exec(line);
+      if (!m || /pc-path-ok/.test(line)) return;
+      const t = line.trim();
+      if (/^(\/\/|\/\*|\*)/.test(t) || (hash && t.startsWith('#'))) return;
+      if (/(^|[\s;,(){}])\/\/(?!\/)/.test(line.slice(0, m.index))) return; // after a // comment (not file:/// or https://)
+      hits.push(`${f}:${i + 1}  ${t.slice(0, 140)}`);
+    });
+  }
+  return hits;
+}
+
+// The two checks every gate runs, as gate items ({ name, pass, why, sec }): runGate runs them first, and the Stop hook
+// runs them itself for a gate with its own runner (install.mjs --adopt), which never calls runGate.
+export const STALE = 'this copy has the newest code from GitHub', PCPATH = 'no PC-only paths in the code the gate runs';
+export function staleCheck(root = ROOT) {
+  const s = Date.now();
+  const b = behindGitHub(root);
+  const stale = !!b.files?.length;
+  const more = stale && b.files.length > 6 ? ` and ${b.files.length - 6} more` : '';
+  return { name: STALE, pass: !stale, sec: Math.round((Date.now() - s) / 100) / 10, ...(b.skip && b.skip !== 'no GitHub remote' ? { note: `not checked: ${b.skip}` } : {}),
+    // merge, not rebase: both computers commit their own kit roll-outs, so a rebase replays a clash per commit
+    why: stale ? `this copy is ${b.behind} commit(s) behind GitHub (${b.main}): pull/rebase first (commit your work, then git merge ${b.main}; when only the kit's own files clash: node ~/Documents/shared-ai-context/gate-kit/install.mjs --update . and git add them); the gate would judge old code. Newer on GitHub: ${b.files.slice(0, 6).join(', ')}${more}` : '' };
+}
+export function pcPathCheck(root = ROOT) {
+  const s = Date.now();
+  const hits = pcOnlyPaths(root);
+  return { name: PCPATH, pass: !hits.length, sec: Math.round((Date.now() - s) / 100) / 10,
+    why: hits.length ? `${hits.slice(0, 8).join('\n')}\nThese paths exist only on Tyler's PC, so this gate crashes on the Mac. Build them from the home folder (works in any copy): pathToFileURL(path.join(os.homedir(), 'Documents', 'shared-ai-context', 'tools', 'ui-audit.mjs')).href, or relative to this file: new URL('../../shared-ai-context/tools/ui-audit.mjs', import.meta.url).href. A line that must name the PC (a command sent to it) ends with // pc-path-ok: <why>.` : '' };
+}
+
 // Did THIS chat change the project? Its transcript (and its helpers' transcripts in <transcript>/subagents/) has an
 // Edit / Write / MultiEdit / NotebookEdit inside root, or a shell command that writes (sed -i, >, git pull, Set-Content...)
 // not run after a cd to another folder. A chat that only read here never answers for another chat's half-done work
@@ -36,7 +140,10 @@ const SHELL_WRITE = /(?:^|[;&|(]\s*)(?:sed\s+-i|perl\s+-\w*i|mv|cp|rm|tee|touch|
 // Code in quotes (node -e "...", a heredoc'd script) is read for file writes only: "x > 0" there is no redirect.
 const CODE_WRITE = /\b(?:writeFileSync|appendFileSync|renameSync|rmSync|unlinkSync|copyFileSync|writeFile|appendFile)\s*\(/;
 const shellWrites = (cmd) => CODE_WRITE.test(cmd) || SHELL_WRITE.test(cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""'));
-const normPath = (p) => path.resolve(String(p).replace(/^~(?=[\\/])/, os.homedir()).replace(/^\/([a-z])\//i, '$1:/')).replace(/\\/g, '/').toLowerCase();
+// Symlinks resolved (the nearest folder that exists): Node loads this file by its real path, so on the Mac ROOT under
+// /var/folders is /private/var/folders while a chat's edit says /var/folders (the self-test failed there until v9).
+const realish = (p) => { for (let d = p, rest = ''; ; rest = path.join(path.basename(d), rest), d = path.dirname(d)) { try { return path.join(fs.realpathSync.native(d), rest); } catch { if (path.dirname(d) === d) return p; } } };
+const normPath = (p) => realish(path.resolve(String(p).replace(/^~(?=[\\/])/, os.homedir()).replace(/^\/([a-z])\//i, '$1:/'))).replace(/\\/g, '/').replace(/\/$/, '').toLowerCase();
 export function editedBy(transcript, root = ROOT) {
   if (!transcript || !fs.existsSync(transcript)) return true;
   const r = normPath(root);
@@ -105,13 +212,26 @@ export async function runGate(items, { name = path.basename(ROOT), after } = {})
     const r = { name: 'no planted break left behind', pass: false, why: `${left.file} still has a break the tester planted: run node scripts/test-the-tester.mjs (it puts the file back first)` };
     results.push(r); say(r);
   }
-  if (only && !list.some((it) => !it.setup) && !picked(CTRL) && !picked(LINT)) {
+  if (only && !list.some((it) => !it.setup) && ![CTRL, LINT, STALE, PCPATH].some(picked)) {
     const r = { name: 'GATE_ONLY names a check', pass: false, why: `no item of scripts/quick-check.mjs matches /${onlyArg}/` };
     results.push(r); say(r);
   }
+  // Every gate, first: judging a copy that is behind GitHub judges old code, so the other checks don't run.
+  let stale = false;
+  if (picked(STALE)) {
+    const r = staleCheck();
+    stale = !r.pass;
+    results.push(r);
+    if (stale) { say(r); console.log(`SKIP the other checks: they would judge old code`); } else if (r.note) console.log(`NOTE ${STALE}: ${r.note}`);
+  }
+  // Every gate, free: the code the gate runs must run on both computers.
+  if (picked(PCPATH) && !stale) {
+    const r = pcPathCheck();
+    results.push(r); if (!r.pass) say(r);
+  }
   // Every gate, free: a backslash sent through a shell (node -e, a heredoc) becomes an invisible control character
   // in code (\b turned into a backspace on 2026-10-16 and again 2026-10-22). Write code with Edit/Write instead.
-  if (picked(CTRL)) {
+  if (picked(CTRL) && !stale) {
     const stray = sourceFiles(ROOT).filter((f) => /\.(m?[jt]sx?|cjs|css|html?|json|py|cs|gd|svelte|vue)$/i.test(f)).filter((f) => {
       try { const b = fs.readFileSync(path.join(ROOT, f)); return b.length < 2e6 && b.some((c) => c < 32 && c !== 9 && c !== 10 && c !== 13); } catch { return false; }
     });
@@ -120,7 +240,7 @@ export async function runGate(items, { name = path.basename(ROOT), after } = {})
   }
   // Every gate, free (~1-5 s): Tyler's shared ESLint rules (shared-ai-context/lint), each one a real past mistake with a
   // message written to the AI. Old problems sit in the project's eslint-suppressions.json; only new ones fail.
-  if (picked(LINT)) {
+  if (picked(LINT) && !stale) {
     const s = Date.now();
     let r;
     try {
@@ -132,7 +252,7 @@ export async function runGate(items, { name = path.basename(ROOT), after } = {})
     results.push(r); if (!r.pass) say(r);
   }
   try {
-    for (const it of list) {
+    for (const it of stale ? [] : list) {
       const s = Date.now();
       let pass = false, why = '';
       try {

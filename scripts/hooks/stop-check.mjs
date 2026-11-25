@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ROOT, LAST, PLANTED, fingerprint, readJson, editedBy } from '../gate/kit.mjs';
+import { ROOT, LAST, PLANTED, fingerprint, readJson, editedBy, staleCheck, pcPathCheck } from '../gate/kit.mjs';
 
 let input = {};
 try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { /* run by hand: no hook input */ }
@@ -38,15 +38,28 @@ if (!(last?.fp === fp)) {
   last = readJson(LAST);
   if (!(last?.fp === fp)) {
     fs.writeFileSync(LOCK, JSON.stringify({ pid: process.pid, fp, at: new Date().toISOString() }));
-    let r;
+    let r, pre = [];
     // the whole gate, always: a GATE_ONLY left in the environment would run some checks and record their exit code as a PASS
     const env = { ...process.env, GATE_BY: process.env.GATE_BY || 'stop-hook' };
     delete env.GATE_ONLY;
+    const quick = path.join(ROOT, 'scripts', 'quick-check.mjs');
     try {
-      r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'quick-check.mjs')], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 27, env });
+      // a gate with its own runner (install.mjs --adopt) never calls runGate, so the checks every gate needs run here
+      // first (kit v9: 14 of 132 gates, among them games that imported file:///C:/...); a copy behind GitHub isn't judged
+      let text = '';
+      try { text = fs.readFileSync(quick, 'utf8'); } catch { /* no quick check: the run below records the crash */ }
+      if (!/\brunGate\s*\(/.test(text)) {
+        pre = [staleCheck()];
+        if (pre[0].pass) pre.push(pcPathCheck());
+        pre = pre.filter((x) => !x.pass);
+      }
+      if (!pre.length) r = spawnSync(process.execPath, [quick], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 27, env });
     } finally { fs.rmSync(LOCK, { force: true }); }
     last = readJson(LAST);
-    if (!(last?.fp === fp)) { // a quick check that doesn't stamp (or crashed before it could): record its exit code here
+    if (pre.length) {
+      last = { result: 'FAIL', at: new Date().toISOString(), fp, name, by: 'stop-hook', items: pre.map((x) => ({ name: x.name, pass: false, why: x.why })) };
+      fs.writeFileSync(LAST, JSON.stringify(last, null, 1));
+    } else if (!(last?.fp === fp)) { // a quick check that doesn't stamp (or crashed before it could): record its exit code here
       last = { result: r.status === 0 ? 'PASS' : 'FAIL', at: new Date().toISOString(), fp, name, by: 'stop-hook', items: [{ name: 'quick-check.mjs', pass: r.status === 0, why: `${r.stdout || ''}${r.stderr || ''}`.trim().split(/\r?\n/).slice(-20).join('\n') }] };
       fs.writeFileSync(LAST, JSON.stringify(last, null, 1));
     }
