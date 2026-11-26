@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 9;
+export const GATE_KIT_VERSION = 10;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -140,6 +140,17 @@ const SHELL_WRITE = /(?:^|[;&|(]\s*)(?:sed\s+-i|perl\s+-\w*i|mv|cp|rm|tee|touch|
 // Code in quotes (node -e "...", a heredoc'd script) is read for file writes only: "x > 0" there is no redirect.
 const CODE_WRITE = /\b(?:writeFileSync|appendFileSync|renameSync|rmSync|unlinkSync|copyFileSync|writeFile|appendFile)\s*\(/;
 const shellWrites = (cmd) => CODE_WRITE.test(cmd) || SHELL_WRITE.test(cmd.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""'));
+// The folder a shell command moves to first: a cd at the start, or after folder names set first and joined by ; or &&
+// (`H="<scratch clone>"; cd "$H"; sed -i ...`: game-hub 2026-11-25, a chat working in its own clone as the shared
+// checkout's rules say was blocked three times by the shared copy being behind GitHub). null = no cd: it ran here.
+export function shellDir(cmd) {
+  const vars = {};
+  let rest = String(cmd);
+  for (let m; (m = /^\s*(?:export\s+)?([A-Za-z_]\w*)=(?:"([^"]*)"|'([^']*)'|([^\s;&]*))\s*(?:;|&&)/.exec(rest)); rest = rest.slice(m[0].length)) vars[m[1]] = m[2] ?? m[3] ?? m[4];
+  const cd = /^\s*(?:cd|Set-Location|pushd)\s+(["']?)([^"';&\n]+)\1/i.exec(rest);
+  if (!cd) return null;
+  return cd[2].trim().replace(/\$\{?([A-Za-z_]\w*)\}?/g, (all, n) => (n in vars ? vars[n] : all));
+}
 // Symlinks resolved (the nearest folder that exists): Node loads this file by its real path, so on the Mac ROOT under
 // /var/folders is /private/var/folders while a chat's edit says /var/folders (the self-test failed there until v9).
 const realish = (p) => { for (let d = p, rest = ''; ; rest = path.join(path.basename(d), rest), d = path.dirname(d)) { try { return path.join(fs.realpathSync.native(d), rest); } catch { if (path.dirname(d) === d) return p; } } };
@@ -162,8 +173,8 @@ export function editedBy(transcript, root = ROOT) {
         if (p.type !== 'tool_use' || !p.input) continue;
         if (/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(p.name) && inside(p.input.file_path || p.input.notebook_path || '')) return true;
         if (/^(Bash|PowerShell)$/.test(p.name) && shellWrites(String(p.input.command || ''))) {
-          const cd = /^\s*(?:cd|Set-Location|pushd)\s+(["']?)([^"';&\n]+)\1/i.exec(String(p.input.command));
-          if (!cd || inside(cd[2].trim())) return true;
+          const dir = shellDir(p.input.command);
+          if (dir === null || inside(dir)) return true;
         }
       }
     }
