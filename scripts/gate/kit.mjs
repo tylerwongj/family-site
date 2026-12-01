@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 10;
+export const GATE_KIT_VERSION = 11;
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -182,15 +182,24 @@ export function editedBy(transcript, root = ROOT) {
   return false;
 }
 
+// Sibling folders a project runs code from (package.json "gate": { "watch": ["../room-kit/src"] }): their files count in
+// the fingerprint too, so a change there re-runs this project's gate and a break the tester plants there is seen
+// (room-kit's table kit, 2026-11-30: six table games import their hand, clock and turn chip from it).
+export const watchedDirs = (root = ROOT) => (readJson(path.join(root, 'package.json'), {})?.gate?.watch || []).filter((d) => typeof d === 'string' && d);
 export function fingerprint(root = ROOT) {
   const h = createHash('sha1');
-  for (const f of sourceFiles(root)) {
+  const add = (base, f, label) => {
     let st;
-    try { st = fs.statSync(path.join(root, f)); } catch { continue; } // deleted, not yet committed
-    if (!st.isFile()) continue;
-    h.update(f + '\0');
-    h.update(st.size > 2e6 ? `${st.size}:${st.mtimeMs}` : fs.readFileSync(path.join(root, f)));
+    try { st = fs.statSync(path.join(base, f)); } catch { return; } // deleted, not yet committed
+    if (!st.isFile()) return;
+    h.update(label + '\0');
+    h.update(st.size > 2e6 ? `${st.size}:${st.mtimeMs}` : fs.readFileSync(path.join(base, f)));
     h.update('\0');
+  };
+  for (const f of sourceFiles(root)) add(root, f, f);
+  for (const d of watchedDirs(root)) {
+    const base = path.resolve(root, d);
+    if (fs.existsSync(base)) for (const f of sourceFiles(base)) add(base, f, `${d}/${f}`);
   }
   return h.digest('hex').slice(0, 12);
 }
