@@ -1,7 +1,12 @@
 // Claude Code Stop hook (gate kit; wired in .claude/settings.json as node "$CLAUDE_PROJECT_DIR/scripts/hooks/stop-check.mjs"
-// so it runs on the PC and the Mac). When a chat tries to finish and a source file changed since the last PASS, run
-// scripts/quick-check.mjs. FAIL = the chat is told what broke and keeps working. Nothing changed = instant.
+// with "asyncRewake": true, so it runs on the PC and the Mac). When a chat finishes and a source file changed since the
+// last PASS, run scripts/quick-check.mjs IN THE BACKGROUND: the chat is free at once (a held Stop hook queued Tyler's
+// own typed words, board notes and job notices: game-hub chats held 13-22 min, 2026-12-01). FAIL = exit 2 with what
+// broke, which wakes the chat to fix it; PASS = exit 0, silent. Nothing changed = instant.
 // Two chats in one folder: the second waits for the first run and uses its result (no port clash).
+// A result for a version the code already moved past is dropped: the stop after that change judges the new version.
+// Run any other way (gate-before-reply at wrap_up, test-the-tester, by hand) it answers like a blocking hook: JSON on stdout.
+// --run-only: run the gate if needed and stamp it, report nothing (gate-before-reply starts it so it can stop waiting).
 // One block per version: finishing again with no source change lets the chat stop, but it must tell Tyler.
 // A chat that never changed this folder (only read it) isn't gated: a red gate from another chat's work is that chat's.
 // Don't edit this copy: change shared-ai-context/gate-kit, then install.mjs --update.
@@ -12,6 +17,8 @@ import { ROOT, LAST, PLANTED, fingerprint, readJson, editedBy, staleCheck, pcPat
 
 let input = {};
 try { input = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { /* run by hand: no hook input */ }
+const RUN_ONLY = process.argv.includes('--run-only');
+const rewake = input.hook_event_name === 'Stop'; // started by Claude Code at a chat's stop (asyncRewake: in the background)
 if (!editedBy(input.transcript_path)) process.exit(0);
 const name = path.basename(ROOT);
 const LOCK = path.join(ROOT, '.proof', 'gate-run.lock');
@@ -65,7 +72,10 @@ if (!(last?.fp === fp)) {
     }
   }
 }
+if (RUN_ONLY) process.exit(0);
 if (last.result === 'PASS') { fs.rmSync(FAILS, { force: true }); process.exit(0); }
+// the code changed while this ran in the background: waking the chat about an older version would waste a turn
+if (rewake && fingerprint() !== fp) process.exit(0);
 
 // One block per version: an unchanged version re-reports the same saved FAIL, so blocking again only re-reads the chat
 // (Flopdunk Brawl 2026-11-10: 8 such repeats on a 400k-token chat). Changed source = a new version = a fresh block.
@@ -75,7 +85,7 @@ if (readJson(FAILS, {}).fp === fp) {
 }
 fs.writeFileSync(FAILS, JSON.stringify({ fp }));
 const report = (last.items || []).filter((i) => !i.pass).map((i) => `FAIL ${i.name}\n    ${String(i.why || '').replace(/\n/g, '\n    ')}`).join('\n').slice(0, 4000);
-console.log(JSON.stringify({
-  decision: 'block',
-  reason: `${name} gate FAILED (version ${fp}). Fix it before you finish; never weaken a check to make it pass unless the check itself is wrong (then say so to Tyler). If you cannot fix it in this reply, stop and tell Tyler what is still failing: finishing again with no code change is let through.\n${report}\nRerun: node scripts/quick-check.mjs`,
-}));
+const reason = `${rewake ? 'Your last reply is already out: this gate ran after it, in the background. ' : ''}${name} gate FAILED (version ${fp}). Fix it before you finish; never weaken a check to make it pass unless the check itself is wrong (then say so to Tyler). If you cannot fix it in this reply, stop and tell Tyler what is still failing: finishing again with no code change is let through.\n${report}\nRerun: node scripts/quick-check.mjs`;
+// exit 2 with the reason on stderr wakes the chat (asyncRewake); the JSON answers a caller that waits (gate-before-reply)
+if (rewake) { process.stderr.write(`${reason}\n`); process.exit(2); }
+console.log(JSON.stringify({ decision: 'block', reason }));

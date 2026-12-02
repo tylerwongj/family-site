@@ -6,7 +6,8 @@
           {
             "type": "command",
             "command": "node \"$CLAUDE_PROJECT_DIR/scripts/hooks/stop-check.mjs\"",
-            "timeout": 1800
+            "timeout": 5400,
+            "asyncRewake": true
           }
         ]
       }
