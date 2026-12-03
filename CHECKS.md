@@ -12,3 +12,4 @@ Rung = Lauren Tan's ladder: 1 impossible by design · 2 the build fails naming t
 | Phone home: "You say it / It types it" stacks, each sentence on one line at 360 (Tyler's Samsung) and 375 (e0cd622; it still wrapped "5!" until 2026-10-25) | quick-check "home on a phone" | 3 | 2026-10-25 planted `say-types-squeezed` |
 | No errors, sideways scroll, covered buttons, cut-off or blurry pictures (Tyler 2026-10-16) at desktop, Mac, 375x812, 844x390, 891x309; light mode kept | `scripts/shots.mjs` in the gate | 3 | not yet planted |
 | Main buttons small, bottom right on desktop (the download button was a full-width bar until 2026-10-25); no squashed text | shared UI audit at 1440 / 780 / 375 | 3 | its `--self-test` |
+| Speech Transcriber privacy page (Microsoft Store): no link to the free family pages, dated, contact email, the key facts said | `npm test` "Speech Transcriber privacy page" | 3 | 2026-12-03 planted a brand link to `../` |

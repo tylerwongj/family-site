@@ -15,6 +15,7 @@ const PAGES = [
   ['home', '/'],
   ['speech', '/speech-transcriber/'],
   ['speech-demo', '/speech-transcriber/?demo'], // sample release data, local preview only
+  ['speech-privacy', '/speech-transcriber/privacy/'], // linked from the Microsoft Store listing
   ['tips', '/ai-tips/'],
   ['computer-use', '/ai-tips/computer-use/'],
 ];
