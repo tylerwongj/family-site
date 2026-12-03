@@ -16,11 +16,25 @@ const symbols = new Set([...sprite.matchAll(/<symbol id="([^"]+)"/g)].map((m) =>
 const EXTERNAL_OK = [
   'https://chatgpt.com/',
   'https://learn.chatgpt.com/docs/',
+  'https://privacy.microsoft.com/', // Speech Transcriber's privacy page: buying is Microsoft's part
 ];
 
 test('site has the expected pages', () => {
   const rel = pages.map((p) => relative(SITE, p).replaceAll('\\', '/')).sort();
-  assert.deepEqual(rel, ['ai-tips/computer-use/index.html', 'ai-tips/index.html', 'index.html', 'speech-transcriber/index.html']);
+  assert.deepEqual(rel, ['ai-tips/computer-use/index.html', 'ai-tips/index.html', 'index.html', 'speech-transcriber/index.html', 'speech-transcriber/privacy/index.html']);
+});
+
+test('Speech Transcriber privacy page (Microsoft Store listing): stand-alone, dated, with a contact', () => {
+  const html = readFileSync(join(SITE, 'speech-transcriber/privacy/index.html'), 'utf8');
+  // Store buyers pay; the free family downloads must not be one click away.
+  for (const [, url] of html.matchAll(/href="([^"]+)"/g)) {
+    assert.match(url, /^(\.\.\/\.\.\/assets\/|https:|mailto:)/, `privacy page links to a family page: ${url}`);
+  }
+  assert.match(html, /Last updated [A-Z][a-z]+ \d{1,2}, 20\d\d\./);
+  assert.match(html, /href="mailto:hello@goodtwiststudios\.com"/);
+  for (const must of ['microphone', 'never uploaded', 'Send feedback', 'Microsoft Store', 'Uninstalling', 'children under 13']) {
+    assert.ok(html.includes(must), `privacy page must say: ${must}`);
+  }
 });
 
 test('home page: apps only, with one link to the AI page at the bottom (Tyler 2026-10-14)', () => {

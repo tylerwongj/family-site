@@ -61,5 +61,5 @@ process.exitCode = await runGate([
     }
     return bad;
   } },
-  { name: 'pages pass the UI audit (1440 / 780 / 375)', run: async () => (await Promise.all(['', 'speech-transcriber/?demo', 'ai-tips/', 'ai-tips/computer-use/'].map((p) => uiAudit(app.url + p, { browser: b }).then((x) => x.map((y) => `/${p} ${y}`))))).flat() },
+  { name: 'pages pass the UI audit (1440 / 780 / 375)', run: async () => (await Promise.all(['', 'speech-transcriber/?demo', 'speech-transcriber/privacy/', 'ai-tips/', 'ai-tips/computer-use/'].map((p) => uiAudit(app.url + p, { browser: b }).then((x) => x.map((y) => `/${p} ${y}`))))).flat() },
 ], { after: async () => { await b?.close(); await app?.stop(); } });
