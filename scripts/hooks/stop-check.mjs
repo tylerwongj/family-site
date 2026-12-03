@@ -35,16 +35,37 @@ if (planted?.pid && !process.env.PLANTED_BY_TESTER && alive(planted.pid)) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 fs.mkdirSync(path.join(ROOT, '.proof'), { recursive: true });
 
+// One gate per folder at a time. The lock file is created exclusively, so of all the chats waiting exactly one gets it
+// (2026-12-02: they all saw it free in the same moment and started: 27 gates in 2 folders, the Mac at 100 % CPU). A lock
+// whose owner died, or that is older than the slowest gate measured (42 min), is taken over, by one chat only.
+const LOCK_MS = Number(process.env.GATE_LOCK_WAIT_MS || 45 * 60000);
+const mtime = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } };
+const held = () => {
+  const l = readJson(LOCK);
+  if (!l) return Date.now() - mtime(LOCK) < 10000; // being written right now, or left broken
+  return alive(l.pid) && Date.now() - Date.parse(l.at) < LOCK_MS;
+};
+const create = () => {
+  try { fs.writeFileSync(LOCK, JSON.stringify({ pid: process.pid, fp, at: new Date().toISOString() }), { flag: 'wx' }); return true; } catch { return false; }
+};
+function takeLock() {
+  if (create()) return true;
+  if (held()) return false;
+  const guard = `${LOCK}.take`; // only one chat at a time may remove an old lock
+  try { fs.mkdirSync(guard); } catch { if (Date.now() - mtime(guard) > 10000) fs.rmSync(guard, { recursive: true, force: true }); return false; }
+  try { if (held()) return false; fs.rmSync(LOCK, { force: true }); return create(); } finally { fs.rmSync(guard, { recursive: true, force: true }); }
+}
+const freeLock = () => { if (readJson(LOCK)?.pid === process.pid) fs.rmSync(LOCK, { force: true }); };
+
 let fp = fingerprint();
 let last = readJson(LAST);
 if (!(last?.fp === fp)) {
-  // another chat is running this gate: wait for it (up to 25 min: the test line may queue its browsers), then re-read
-  const waitUntil = Date.now() + Number(process.env.GATE_LOCK_WAIT_MS || 25 * 60000);
-  for (let l = readJson(LOCK); l && alive(l.pid) && l.pid !== process.pid && Date.now() < waitUntil; l = readJson(LOCK)) await sleep(2000);
+  // another chat is running this gate: wait for it, then use its result, or run it once for the code as it is now
+  while (!takeLock()) await sleep(2000);
   fp = fingerprint();
   last = readJson(LAST);
-  if (!(last?.fp === fp)) {
-    fs.writeFileSync(LOCK, JSON.stringify({ pid: process.pid, fp, at: new Date().toISOString() }));
+  if (last?.fp === fp) freeLock();
+  else {
     let r, pre = [];
     // the whole gate, always: a GATE_ONLY left in the environment would run some checks and record their exit code as a PASS
     const env = { ...process.env, GATE_BY: process.env.GATE_BY || 'stop-hook' };
@@ -61,7 +82,7 @@ if (!(last?.fp === fp)) {
         pre = pre.filter((x) => !x.pass);
       }
       if (!pre.length) r = spawnSync(process.execPath, [quick], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 27, env });
-    } finally { fs.rmSync(LOCK, { force: true }); }
+    } catch (e) { freeLock(); throw e; }
     last = readJson(LAST);
     if (pre.length) {
       last = { result: 'FAIL', at: new Date().toISOString(), fp, name, by: 'stop-hook', items: pre.map((x) => ({ name: x.name, pass: false, why: x.why })) };
@@ -70,6 +91,7 @@ if (!(last?.fp === fp)) {
       last = { result: r.status === 0 ? 'PASS' : 'FAIL', at: new Date().toISOString(), fp, name, by: 'stop-hook', items: [{ name: 'quick-check.mjs', pass: r.status === 0, why: `${r.stdout || ''}${r.stderr || ''}`.trim().split(/\r?\n/).slice(-20).join('\n') }] };
       fs.writeFileSync(LAST, JSON.stringify(last, null, 1));
     }
+    freeLock(); // after the result is saved, so the next chat in line reads it instead of running again
   }
 }
 if (RUN_ONLY) process.exit(0);
