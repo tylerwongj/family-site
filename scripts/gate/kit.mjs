@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export const GATE_KIT_VERSION = 14; // v14: private fault workspaces for projects that supply release inputs
+export const GATE_KIT_VERSION = 15; // v15: handle test server port collisions and bound startup probes
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const LAST = path.join(ROOT, '.proof', 'gate-last.json');
 export const PLANTED = path.join(ROOT, '.local', 'planted-break.json');
@@ -323,28 +323,104 @@ export function freePort() {
 
 // Start the app on a spare port (never the live copy's port): `{port}` in cmd and env values is replaced, and PORT is
 // set too. Ready = the url answers below 500. Returns { url, port, stop }. Only this process tree is stopped.
-export async function startServer({ cmd, port, env = {}, path: p = '/', timeoutMs = 60000, cwd = ROOT }) {
-  port = port || await freePort();
-  const line = cmd.replace(/\{port\}/g, String(port));
-  const own = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v).replace(/\{port\}/g, String(port))]));
-  const child = spawn(line, { cwd, shell: true, env: { ...process.env, PORT: String(port), BROWSER: 'none', ...own }, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
-  let log = '';
-  child.stdout.on('data', (d) => { log = (log + d).slice(-4000); });
-  child.stderr.on('data', (d) => { log = (log + d).slice(-4000); });
-  const stop = async () => {
-    if (child.exitCode !== null) return;
-    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-    else { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ } }
-  };
-  const url = `http://127.0.0.1:${port}${p}`;
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) {
-    if (child.exitCode !== null) throw new Error(`the app stopped while starting (${line}):\n${log.slice(-800)}`);
-    try { const r = await fetch(url); if (r.status < 500) return { url, port, stop, log: () => log }; } catch { /* not up yet */ }
-    await new Promise((r) => setTimeout(r, 300));
+// HTTP alone can report a neighbor as ready before our app even binds.
+// Check the detached shell's process group on Mac. Windows shells can
+// spawn several descendants, so follow only the listener's parent chain.
+function ownsListener(child, port, end) {
+  const run = (cmd, args) => spawnSync(cmd, args, {
+    encoding: 'utf8', windowsHide: true, timeout: Math.max(1, Math.min(3500, end - Date.now()))
+  });
+  if (process.platform === 'darwin') {
+    const check = run('/usr/sbin/lsof', ['-nP', '-a', '-g' + child.pid, '-iTCP:' + port, '-sTCP:LISTEN', '-Fp']);
+    return check.status === 0 && /^p\d+/m.test(check.stdout);
   }
-  await stop();
-  throw new Error(`nothing answered on ${url} within ${Math.round(timeoutMs / 1000)} s (${line}). Does the app read PORT or {port}?\n${log.slice(-600)}`);
+  if (process.platform === 'win32') {
+    const sockets = run('netstat.exe', ['-ano', '-p', 'tcp']);
+    if (sockets.status !== 0) return false;
+    for (const row of sockets.stdout.split(/\r?\n/)) {
+      const [, local, remote, , pid] = row.trim().split(/\s+/);
+      if (!['127.0.0.1:' + port, '0.0.0.0:' + port, '[::]:' + port].includes(local) ||
+          !remote?.endsWith(':0') || !/^\d+$/.test(pid)) continue;
+      if (Number(pid) === child.pid) return true;
+      const script = `$n=${pid}; for($i=0; $n -gt 0 -and $i -lt 16; $i++){
+        $n=(Get-CimInstance Win32_Process -Filter "ProcessId=$n" -Property ParentProcessId).ParentProcessId
+        if($n -eq ${child.pid}){exit 0}
+      }; exit 1`;
+      if (run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]).status === 0) return true;
+    }
+    return false;
+  }
+  return true; // Other platforms retain the startup and exit checks.
+}
+
+// A free port is only a candidate until the app binds it. Check for a
+// listener before launch, then retry only a failed bind on an automatic port.
+async function checkAvailable(port) {
+  await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(port, '127.0.0.1', () => probe.close(resolve));
+  });
+}
+
+export async function startServer({ cmd, port, env = {}, path: p = '/', timeoutMs = 60000, cwd = ROOT }) {
+  const end = Date.now() + timeoutMs;
+  for (let attempt = 1; ; attempt++) {
+    const candidate = port || await freePort();
+    try {
+      await checkAvailable(candidate);
+      return await launch(candidate);
+    } catch (err) {
+      if (port || err.code !== 'EADDRINUSE' || attempt >= 3 || Date.now() >= end) throw err;
+    }
+  }
+
+  async function launch(port) {
+    const line = cmd.replace(/\{port\}/g, String(port));
+    const own = Object.fromEntries(Object.entries(env).map(([k, v]) => [k, String(v).replace(/\{port\}/g, String(port))]));
+    const url = `http://127.0.0.1:${port}${p}`;
+    const child = spawn(line, { cwd, shell: true, env: { ...process.env, PORT: String(port), BROWSER: 'none', ...own }, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    let log = '', finished = false, stopped = false, failure;
+    const capture = d => { log = (log + d).slice(-4000); };
+    child.stdout.on('data', capture);
+    child.stderr.on('data', capture);
+    // close follows the final stderr chunk, unlike exit.
+    child.once('error', err => { failure = err; });
+    child.once('close', () => { finished = true; });
+    const stop = async () => {
+      if (stopped || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
+      stopped = true;
+      if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      else { try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ } }
+    };
+    const pause = ms => new Promise(resolve => setTimeout(resolve, Math.min(ms, Math.max(0, end - Date.now()))));
+    const started = Date.now();
+    while (Date.now() < end && !finished && !failure) {
+      try {
+        const r = await fetch(url, { signal: AbortSignal.timeout(Math.max(1, end - Date.now())) });
+        r.body?.cancel().catch(() => {});
+        if (r.status < 500 && ownsListener(child, port, end)) {
+          // A competing server can answer immediately while the child is
+          // reporting its bind error. Give that early exit time to arrive.
+          await pause(Math.max(0, 300 - (Date.now() - started)));
+          if (!finished && !failure && child.exitCode === null && child.signalCode === null && Date.now() < end)
+            return { url, port, stop, log: () => log };
+        }
+      } catch { /* not up yet */ }
+      if (!finished && !failure) await pause(300);
+    }
+    await stop();
+    if (failure) throw failure;
+    if (finished) {
+      const err = new Error(`the app stopped while starting (${line}):\n${log.slice(-800)}`);
+      const bindFailure = log.split(/\r?\n/).some(line =>
+        /\bEADDRINUSE\b|address already in use|port \d+ is already in use/i.test(line) &&
+        line.split(/\D+/).includes(String(port)));
+      if (bindFailure) err.code = 'EADDRINUSE';
+      throw err;
+    }
+    throw new Error(`nothing answered on ${url} within ${Math.round(timeoutMs / 1000)} s (${line}). Does the app read PORT or {port}?\n${log.slice(-600)}`);
+  }
 }
 
 // A tiny static file server for plain HTML games/sites (no build step). Returns { url, port, stop }.
@@ -359,8 +435,11 @@ export async function serveStatic(dir = ROOT, { port } = {}) {
     res.writeHead(200, { 'content-type': types[path.extname(f).toLowerCase()] || 'application/octet-stream' });
     fs.createReadStream(f).pipe(res);
   });
-  port = port || await freePort();
-  await new Promise((ok) => srv.listen(port, '127.0.0.1', ok));
+  await new Promise((ok, no) => {
+    srv.once('error', no);
+    srv.listen(port || 0, '127.0.0.1', () => { srv.off('error', no); ok(); });
+  });
+  port = srv.address().port;
   return { url: `http://127.0.0.1:${port}/`, port, stop: () => new Promise((ok) => srv.close(ok)) };
 }
 
